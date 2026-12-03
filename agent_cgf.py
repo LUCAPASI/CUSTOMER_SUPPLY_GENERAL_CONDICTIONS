@@ -14,8 +14,8 @@ EMAIL_PASSWORD = os.environ.get("EMAIL_PASSWORD")
 EMAIL_DESTINATARIO = os.environ.get("EMAIL_DESTINATARIO")
 
 # Credenziali portale Ansaldo Energia (da impostare come Secrets, MAI nel codice)
-AEN_USERNAME = os.environ.get("u15911")
-AEN_PASSWORD = os.environ.get("Resilienza33$")
+AEN_USERNAME = os.environ.get("AEN_USERNAME")
+AEN_PASSWORD = os.environ.get("AEN_PASSWORD")
 AEN_LOGIN_URL = "https://vendorhub.ansaldoenergia.com/web/index.html"
 AEN_HOME_URL = "https://vendorhub.ansaldoenergia.com/esop/guest/home.do"
 
