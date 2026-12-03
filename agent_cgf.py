@@ -3,6 +3,7 @@ import re
 import requests
 import pandas as pd
 import smtplib
+from datetime import datetime
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from playwright.sync_api import sync_playwright
@@ -47,6 +48,9 @@ def format_date_eur(val):
     """Formatta la data nel formato europeo GG/MM/AAAA."""
     if pd.isna(val) or str(val).strip() == "":
         return ""
+    # Valore già di tipo data (cella Excel con formato data): nessuna rilettura da testo
+    if isinstance(val, (pd.Timestamp, datetime)):
+        return val.strftime('%d/%m/%Y')
     val_str = str(val).strip()
     try:
         dt = pd.to_datetime(val_str, dayfirst=True)
@@ -55,17 +59,58 @@ def format_date_eur(val):
         return val_str
 
 
+def format_revisione(val):
+    """Restituisce la revisione come testo; corregge celle numeriche formattate come data in Excel."""
+    if pd.isna(val):
+        return ""
+    if isinstance(val, (pd.Timestamp, datetime)):
+        # cella numerica formattata come data: ricavo il numero originale
+        return str((pd.Timestamp(val) - pd.Timestamp("1899-12-30")).days)
+    return str(val).strip()
+
+
 # ---------------------------------------------------------------------------
 # ANSALDO ENERGIA (AEN): verifica presenza allegato sul portale VendorHub
 # ---------------------------------------------------------------------------
 def titolo_atteso_aen(data_val):
     """Ricava es. 'Condizioni Generali e Allegati Ottobre 2026' dalla data in Excel."""
-    dt = pd.to_datetime(data_val, dayfirst=True)
+    if isinstance(data_val, (pd.Timestamp, datetime)):
+        dt = data_val
+    else:
+        dt = pd.to_datetime(str(data_val).strip(), dayfirst=True)
     return f"Condizioni Generali e Allegati {MESI_IT[dt.month - 1]} {dt.year}"
 
 
 def _norm(s):
     return re.sub(r"\s+", " ", s).strip().lower()
+
+
+def _leggi_testo(page):
+    """Testo della pagina + eventuali frame."""
+    testo = ""
+    try:
+        testo = page.inner_text("body")
+    except Exception:
+        pass
+    for fr in page.frames:
+        try:
+            testo += "\n" + fr.inner_text("body")
+        except Exception:
+            pass
+    return testo
+
+
+def _attendi(page, ms=30000):
+    """Attende il caricamento senza fallire se il portale ha richieste sempre attive."""
+    try:
+        page.wait_for_load_state("domcontentloaded", timeout=ms)
+    except Exception:
+        pass
+    try:
+        page.wait_for_load_state("networkidle", timeout=ms)
+    except Exception:
+        pass
+    page.wait_for_timeout(2000)
 
 
 def check_aen(titolo_atteso):
@@ -81,41 +126,52 @@ def check_aen(titolo_atteso):
     try:
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=True)
-            ctx = browser.new_context(ignore_https_errors=True, locale="it-IT")
-            page = ctx.new_page()
-            page.goto(AEN_LOGIN_URL, timeout=60000, wait_until="networkidle")
+            try:
+                ctx = browser.new_context(ignore_https_errors=True, locale="it-IT")
+                page = ctx.new_page()
 
-            # --- LOGIN (selettori generici: da verificare sul portale reale) ---
-            if page.locator("input[type='password']").count() == 0:
-                # eventuale link/bottone "Login / Accedi" che apre il form
-                for txt in ["Login", "Accedi", "Sign in", "Vendor"]:
-                    btn = page.get_by_text(txt, exact=False).first
-                    if btn.count():
-                        btn.click()
-                        page.wait_for_load_state("networkidle")
-                        break
+                page.goto(AEN_LOGIN_URL, timeout=60000, wait_until="domcontentloaded")
+                _attendi(page)
+                print(f"    [AEN] Pagina iniziale: {page.url}")
 
-            page.locator("input[type='password']").first.wait_for(timeout=20000)
-            user_field = page.locator(
-                "input[type='text']:visible, input[type='email']:visible, input:not([type]):visible"
-            ).first
-            user_field.fill(AEN_USERNAME)
-            page.locator("input[type='password']").first.fill(AEN_PASSWORD)
-            page.keyboard.press("Enter")
-            page.wait_for_load_state("networkidle", timeout=60000)
+                # --- LOGIN (selettori generici: da verificare sul portale reale) ---
+                if page.locator("input[type='password']").count() == 0:
+                    for txt in ["Login", "Accedi", "Sign in", "Vendor"]:
+                        btn = page.get_by_text(txt, exact=False).first
+                        if btn.count():
+                            btn.click()
+                            _attendi(page)
+                            break
 
-            # --- pagina con gli allegati ---
-            page.goto(AEN_HOME_URL, timeout=60000, wait_until="networkidle")
+                page.locator("input[type='password']").first.wait_for(timeout=20000)
+                user_field = page.locator(
+                    "input[type='text']:visible, input[type='email']:visible, input:not([type]):visible"
+                ).first
+                user_field.fill(AEN_USERNAME)
+                page.locator("input[type='password']").first.fill(AEN_PASSWORD)
+                page.keyboard.press("Enter")
+                _attendi(page, 45000)
+                print(f"    [AEN] Dopo il login: {page.url}")
 
-            # testo di pagina + eventuali frame
-            testo = page.inner_text("body")
-            for fr in page.frames:
+                # --- pagina con gli allegati (tollera ERR_ABORTED / redirect) ---
                 try:
-                    testo += "\n" + fr.inner_text("body")
+                    page.goto(AEN_HOME_URL, timeout=60000, wait_until="domcontentloaded")
+                except Exception as e:
+                    print(f"    [AEN] Navigazione interrotta, proseguo: {str(e)[:120]}")
+                _attendi(page, 45000)
+                print(f"    [AEN] Pagina allegati: {page.url}")
+
+                testo = _leggi_testo(page)
+
+                # file di debug (screenshot + testo letto)
+                try:
+                    page.screenshot(path="aen_debug.png", full_page=True)
                 except Exception:
                     pass
-
-            browser.close()
+                with open("aen_debug.txt", "w", encoding="utf-8") as f:
+                    f.write(f"URL: {page.url}\n\n{testo}")
+            finally:
+                browser.close()
 
         testo_n = _norm(testo)
 
@@ -129,12 +185,12 @@ def check_aen(titolo_atteso):
             return False, " | ".join(trovati)
 
         # nessun documento simile: probabile login fallito / pagina diversa
-        if "password" in testo_n and "login" in testo_n:
+        if "password" in testo_n and ("login" in testo_n or "accedi" in testo_n):
             return None, "Login probabilmente non riuscito"
         return False, "Nessun documento 'Condizioni Generali e Allegati' trovato"
 
     except Exception as e:
-        return None, f"Errore verifica AEN: {e}"
+        return None, f"Errore verifica AEN: {str(e)[:200]}"
 
 
 # ---------------------------------------------------------------------------
@@ -234,7 +290,7 @@ def main():
 
     for index, row in df.iterrows():
         cliente = str(row['CLIENTE']).strip()
-        revisione = str(row['REVISIONE']).strip()
+        revisione = format_revisione(row['REVISIONE'])
         data_doc = format_date_eur(row['DATA'])
         link = str(row['LINK']).strip()
         errore = False
@@ -244,8 +300,12 @@ def main():
 
         if "ANSALDO" in cliente.upper():
             # AEN: verifica sul portale che l'allegato atteso sia presente
-            titolo = titolo_atteso_aen(row['DATA'])
-            esito, dettaglio = check_aen(titolo)
+            try:
+                titolo = titolo_atteso_aen(row['DATA'])
+                esito, dettaglio = check_aen(titolo)
+            except Exception as e:
+                esito, dettaglio = None, f"Errore elaborazione AEN: {str(e)[:200]}"
+
             if esito is None:
                 errore = True
                 aggiornamento_rilevato = True
